@@ -14,13 +14,14 @@ import {
 
 
 interface TollItem {
-    id: number | null;
+    id: string;
     name: string;
     highway: string;
     state: string;
     distance: string;
     toll: number | null;
     timestamp: string | null;
+    timestampDate: Date | null;   // ← new
     closingBalance: number | null;
     transactionId: string;
 }
@@ -31,7 +32,9 @@ interface RouteSummary {
     plazaCount: number;
     totalToll: number;
     routeName: string;
-        openingBalanceUsed: number;
+    openingBalanceUsed: number;
+    computedDuration: string;
+    estimatedArrival: string;
 
 }
 
@@ -42,6 +45,8 @@ interface NormalizedToll {
     entryTimestamp: string | null;
     exitTimestamp: string | null;
     toll: number | null;
+    distanceMeters: number | null;      // ← new: distance from origin to this toll
+    exitDistanceMeters: number | null;  // ← new: for ticket-system tolls, distance at exit point
 }
 
 function normalizeToll(t: any): NormalizedToll {
@@ -67,7 +72,24 @@ function normalizeToll(t: any): NormalizedToll {
 
     const toll = t?.tagCost ?? t?.cashCost ?? null;
 
-    return { name, highway, state, entryTimestamp, exitTimestamp, toll };
+    const distanceMeters = hasStartEnd
+        ? t.start?.arrival?.distance ?? null
+        : t?.arrival?.distance ?? null;
+
+    const exitDistanceMeters = hasStartEnd
+        ? t.end?.arrival?.distance ?? null
+        : null;
+
+    return {
+        name,
+        highway,
+        state,
+        entryTimestamp,
+        exitTimestamp,
+        toll,
+        distanceMeters,
+        exitDistanceMeters,
+    };
 }
 
 
@@ -92,15 +114,20 @@ export default function TollCalculator() {
         startTime: "",
         openingBalance: "",
         statementFrom: new Date().toISOString().split("T")[0],
-statementTo: new Date().toISOString().split("T")[0],
+        statementTo: new Date().toISOString().split("T")[0],
+        avgSpeed: "40",
     });
 
     const buildFromRoute = (route: any) => {
-const openingBalanceUsed = formData.openingBalance
-    ? Number(formData.openingBalance)
-    : generateAutoOpeningBalance(formData.truckNumber || formData.mobile || "DEFAULT");
+        let runningBalance = formData.openingBalance
+            ? Number(formData.openingBalance)
+            : generateAutoOpeningBalance(formData.truckNumber || formData.mobile || "DEFAULT");
 
-let runningBalance = openingBalanceUsed;
+        const openingBalanceUsed = runningBalance;
+
+        const speedKmph = Number(formData.avgSpeed) || 40;
+        const tripStart = getTripStartDateTime(formData.tripDate, formData.startTime);
+
         const plazas: TollItem[] = (route.tolls ?? []).map((t: any, idx: number) => {
             const n = normalizeToll(t);
 
@@ -108,30 +135,85 @@ let runningBalance = openingBalanceUsed;
                 runningBalance -= n.toll;
             }
 
+            // Use the exit distance if it's a ticket-system corridor (charge
+            // happens at the exit point), otherwise the toll's own distance.
+            const relevantDistance = n.exitDistanceMeters ?? n.distanceMeters;
+            const computedEta = computeEtaFromDistance(tripStart, relevantDistance, speedKmph);
+
             return {
                 id: `${route.summary?.name ?? "route"}-${idx}`,
                 name: n.name,
                 highway: n.highway,
                 state: n.state,
-                distance: "—",
+                distance: relevantDistance != null ? `${(relevantDistance / 1000).toFixed(1)} km` : "—",
                 toll: n.toll,
-                timestamp: n.exitTimestamp ?? n.entryTimestamp,
+                timestamp: formatDateTime(computedEta) ?? n.exitTimestamp ?? n.entryTimestamp,
+                timestampDate: computedEta,   // ← new: real Date, for the PDF
                 closingBalance: runningBalance,
                 transactionId: generateDummyTransactionId(),
             };
         });
 
+        // Whole-trip duration/arrival computed the same way, using total
+        // route distance — consistent with the per-toll numbers above,
+        // instead of mixing in TollGuru's own (car-speed) duration estimate.
+        const totalDistanceMeters = route?.summary?.distance?.value ?? null;
+        const totalHours =
+            totalDistanceMeters != null && speedKmph > 0 ? totalDistanceMeters / 1000 / speedKmph : null;
+        const estimatedArrivalDate =
+            totalHours != null ? new Date(tripStart.getTime() + totalHours * 3600 * 1000) : null;
+
         setTollPlazas(plazas);
-setSummary({
-    distance: route?.summary?.distance?.metric ?? "—",
-    duration: route?.summary?.duration?.text ?? "—",
-    plazaCount: plazas.length,
-    totalToll: route?.costs?.tag ?? route?.costs?.cash ?? 0,
-    routeName: route?.summary?.name ?? `${formData.from} to ${formData.to}`,
-    openingBalanceUsed, 
-});
+        setSummary({
+            distance: route?.summary?.distance?.metric ?? "—",
+            duration: totalHours != null ? formatDurationHours(totalHours) : route?.summary?.duration?.text ?? "—",
+            plazaCount: plazas.length,
+            totalToll: route?.costs?.tag ?? route?.costs?.cash ?? 0,
+            routeName: route?.summary?.name ?? `${formData.from} to ${formData.to}`,
+            openingBalanceUsed,
+            computedDuration: totalHours != null ? formatDurationHours(totalHours) : "—",
+            estimatedArrival: formatDateTime(estimatedArrivalDate) ?? "—",
+        });
         setCalculated(true);
     };
+
+    // Builds the trip's actual start datetime from tripDate + startTime,
+    // same fallback logic your API route already uses (default 09:00 IST).
+    function getTripStartDateTime(tripDate: string, startTime: string): Date {
+        const time = startTime && startTime.length > 0 ? startTime : "09:00";
+        const dt = new Date(`${tripDate}T${time}:00+05:30`);
+        return isNaN(dt.getTime()) ? new Date() : dt;
+    }
+
+    // Given a start time, a distance (meters) from origin, and an average
+    // speed (km/h), returns the estimated arrival Date at that distance.
+    function computeEtaFromDistance(start: Date, distanceMeters: number | null, speedKmph: number): Date | null {
+        if (distanceMeters == null || !speedKmph || speedKmph <= 0) return null;
+        const distanceKm = distanceMeters / 1000;
+        const hours = distanceKm / speedKmph;
+        return new Date(start.getTime() + hours * 3600 * 1000);
+    }
+
+    // Formats a duration in hours (decimal) as "Xh Ym", matching TollGuru's style.
+    function formatDurationHours(hours: number): string {
+        const totalMinutes = Math.round(hours * 60);
+        const h = Math.floor(totalMinutes / 60);
+        const m = totalMinutes % 60;
+        return `${h} h ${m} min`;
+    }
+
+    // Formats a Date for display, matching your existing timestamp style.
+    function formatDateTime(d: Date | null): string | null {
+        if (!d) return null;
+        return d.toLocaleString("en-IN", {
+            day: "2-digit",
+            month: "short",
+            year: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true,
+        });
+    }
 
     function generateDummyTransactionId(): string {
         let id = "";
@@ -217,20 +299,20 @@ setSummary({
 
         return date;
     }
-function generateAutoOpeningBalance(truckNumber: string): number {
-    // Deterministic pseudo-random balance seeded by truck number,
-    // so the same vehicle always gets the same "auto" starting balance
-    // instead of a different random number every time you recalculate.
-    const seed = truckNumber.trim().toUpperCase() || "DEFAULT";
-    let hash = 0;
-    for (let i = 0; i < seed.length; i++) {
-        hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+    function generateAutoOpeningBalance(truckNumber: string): number {
+        // Deterministic pseudo-random balance seeded by truck number,
+        // so the same vehicle always gets the same "auto" starting balance
+        // instead of a different random number every time you recalculate.
+        const seed = truckNumber.trim().toUpperCase() || "DEFAULT";
+        let hash = 0;
+        for (let i = 0; i < seed.length; i++) {
+            hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+        }
+        // Map hash to a realistic FASTag balance range, e.g. ₹5,000–₹25,000
+        const min = 5000;
+        const max = 25000;
+        return min + (hash % (max - min));
     }
-    // Map hash to a realistic FASTag balance range, e.g. ₹5,000–₹25,000
-    const min = 5000;
-    const max = 25000;
-    return min + (hash % (max - min));
-}
 
 
 
@@ -341,7 +423,7 @@ function generateAutoOpeningBalance(truckNumber: string): number {
                                     onChange={(e) => setFormData({ ...formData, vehicleType: e.target.value })}
                                     className="w-full px-4 py-2.5 border border-gray-200 rounded-xl appearance-none focus:ring-2 focus:ring-indigo-500 focus:outline-none text-sm font-medium"
                                 >
-                                   <option>Car / Jeep / Van</option>
+                                    <option>Car / Jeep / Van</option>
                                     <option>LCV / Mini Bus</option>
                                     <option>Bus (2 Axle)</option>
                                     <option>Bus (3 Axle)</option>
@@ -438,26 +520,37 @@ function generateAutoOpeningBalance(truckNumber: string): number {
                                     className="w-full px-4 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:border-indigo-500 bg-white"
                                 />
                             </div>
-
+                            <div>
+                                <label className="text-xs font-medium text-gray-500 mb-1 block">
+                                    Average Speed (km/h)
+                                </label>
+                                <input
+                                    type="number"
+                                    min="1"
+                                    value={formData.avgSpeed}
+                                    onChange={(e) => setFormData({ ...formData, avgSpeed: e.target.value })}
+                                    className="w-full px-4 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:border-indigo-500 bg-white"
+                                />
+                            </div>
                             <div>
                                 <label className="text-xs font-medium text-gray-500 mb-1 block">Opening Balance (₹)</label>
-<input
-    type="text"
-    placeholder="Auto (per vehicle)"
-    value={formData.openingBalance}
-    onChange={(e) => setFormData({ ...formData, openingBalance: e.target.value })}
-    className="w-full px-4 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:border-indigo-500 bg-white"
-/>
-{!formData.openingBalance && summary?.openingBalanceUsed != null && (
-    <p className="text-[10px] text-gray-400 mt-1">
-        Using auto balance: ₹{summary.openingBalanceUsed} (based on truck number)
-    </p>
-)}
+                                <input
+                                    type="text"
+                                    placeholder="Auto (per vehicle)"
+                                    value={formData.openingBalance}
+                                    onChange={(e) => setFormData({ ...formData, openingBalance: e.target.value })}
+                                    className="w-full px-4 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:border-indigo-500 bg-white"
+                                />
+                                {!formData.openingBalance && summary?.openingBalanceUsed != null && (
+                                    <p className="text-[10px] text-gray-400 mt-1">
+                                        Using auto balance: ₹{summary.openingBalanceUsed} (based on truck number)
+                                    </p>
+                                )}
                             </div>
                         </div>
 
-                        {/* Date Range Box */}
-                        <div className="bg-[#EEF2FF] border border-indigo-100 rounded-xl p-4 space-y-2">
+                        {/* //                        {/* Date Range Box *
+                      <div className="bg-[#EEF2FF] border border-indigo-100 rounded-xl p-4 space-y-2">
                             <p className="text-xs font-medium text-indigo-700">
                                 PDF statement range — includes all saved trips for this vehicle between these dates
                             </p>
@@ -481,7 +574,7 @@ function generateAutoOpeningBalance(truckNumber: string): number {
                                     />
                                 </div>
                             </div>
-                        </div>
+                        </div> */}
 
                         {/* Logo Uploads */}
                         {/* <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
@@ -529,6 +622,10 @@ function generateAutoOpeningBalance(truckNumber: string): number {
                                 <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-sm">
                                     <div className="text-xs text-gray-400 font-medium mb-1">Distance</div>
                                     <div className="text-xl font-bold text-slate-800">{summary?.distance ?? "—"}</div>
+                                </div>
+                                <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-sm">
+                                    <div className="text-xs text-gray-400 font-medium mb-1">Est. Arrival</div>
+                                    <div className="text-sm font-bold text-slate-800">{summary?.estimatedArrival ?? "—"}</div>
                                 </div>
                                 <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-sm">
                                     <div className="text-xs text-gray-400 font-medium mb-1">Duration</div>
@@ -582,8 +679,8 @@ function generateAutoOpeningBalance(truckNumber: string): number {
                                                         buildFromRoute(route);
                                                     }}
                                                     className={`px-3 py-2 rounded-lg border text-sm text-left ${selectedRouteIndex === idx
-                                                            ? "border-emerald-500 bg-emerald-50 text-emerald-700"
-                                                            : "border-gray-200 text-gray-600 hover:bg-gray-50"
+                                                        ? "border-emerald-500 bg-emerald-50 text-emerald-700"
+                                                        : "border-gray-200 text-gray-600 hover:bg-gray-50"
                                                         }`}
                                                 >
                                                     <div className="font-semibold">
@@ -629,143 +726,140 @@ function generateAutoOpeningBalance(truckNumber: string): number {
                                 </div>
                             </div>
                         </div>
-                        </div>
-                )}
                     </div>
+                )}
+            </div>
 
             {/* HIDDEN PDF TEMPLATE (rendered only when generating the PDF) */}
-                <div
-                    id="pdf-template"
-                    className="hidden p-8 max-w-[800px] mx-auto font-sans"
-                    style={{ backgroundColor: "rgb(255,255,255)", color: "rgb(0,0,0)" }}
-                >
-                    {/* PDF Top Header */}
-                    <div className="flex justify-between items-start mb-6">
-                        <h2 className="text-xl font-bold uppercase tracking-tight" style={{ color: "rgb(0,0,0)" }}>
-                            FASTAG ACCOUNT SUMMARY
-                        </h2>
-                        <div
-                            className="flex items-center gap-3 rounded-xl px-4 py-2"
-                            style={{ backgroundColor: "rgb(243,244,246)" }}
-                        >
-                            <img
-                                src="/bank-logo.jpeg"
-                                alt="Bank logo"
-                                style={{ height: "28px", width: "auto" }}
-                            />
-                            <div style={{ width: "1px", height: "24px", backgroundColor: "rgb(203,213,225)" }} />
-                            <img
-                                src="/blackbuck-logo.jpeg"
-                                alt="Company logo"
-                                style={{ height: "auto", width: "90px" }}
-                            />
-                        </div>
+            <div
+                id="pdf-template"
+                className="hidden p-8 max-w-[800px] mx-auto font-sans"
+                style={{ backgroundColor: "rgb(255,255,255)", color: "rgb(0,0,0)" }}
+            >
+                {/* PDF Top Header */}
+                <div className="flex justify-between items-start mb-6">
+                    <h2 className="text-xl font-bold uppercase tracking-tight" style={{ color: "rgb(0,0,0)" }}>
+                        FASTAG ACCOUNT SUMMARY
+                    </h2>
+                    <div
+                        className="flex items-center gap-3 rounded-xl px-4 py-2"
+                        style={{ backgroundColor: "rgb(243,244,246)" }}
+                    >
+                        <img
+                            src="/bank-logo.jpeg"
+                            alt="Bank logo"
+                            style={{ height: "28px", width: "auto" }}
+                        />
+                        <div style={{ width: "1px", height: "24px", backgroundColor: "rgb(203,213,225)" }} />
+                        <img
+                            src="/blackbuck-logo.jpeg"
+                            alt="Company logo"
+                            style={{ height: "auto", width: "90px" }}
+                        />
                     </div>
-
-                    {/* Customer Details */}
-                    <div className="space-y-1.5 text-sm font-medium mb-6">
-                        <div className="grid grid-cols-12">
-                            <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Customer Name</span>
-                            <span className="col-span-9 uppercase font-bold" style={{ color: "rgb(0,0,0)" }}>: {formData.ownerName || "DURGESH VERMA"}</span>
-                        </div>
-                        <div className="grid grid-cols-12">
-                            <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Customer Mobile</span>
-                            <span className="col-span-9" style={{ color: "rgb(0,0,0)" }}>: {formData.mobile}</span>
-                        </div>
-                        <div className="grid grid-cols-12">
-                            <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Truck Number</span>
-                            <span className="col-span-9 uppercase font-bold" style={{ color: "rgb(0,0,0)" }}>: {formData.truckNumber || "NL01AK0501"}</span>
-                        </div>
-                        <div className="grid grid-cols-12">
-                            <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Truck Owner Name</span>
-                            <span className="col-span-9 uppercase font-bold" style={{ color: "rgb(0,0,0)" }}>: {formData.ownerName || "DURGESH VERMA"}</span>
-                        </div>
-                        <div className="grid grid-cols-12">
-                            <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Route (From - To)</span>
-                            <span className="col-span-9 uppercase font-bold" style={{ color: "rgb(0,0,0)" }}>: {formData.from} - {formData.to}</span>
-                        </div>
-                        <div className="grid grid-cols-12">
-                            <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Statement Duration</span>
-                            <span className="col-span-9 font-bold" style={{ color: "rgb(0,0,0)" }}>: {formData.statementFrom} to {formData.statementTo}</span>
-                        </div>
-                    </div>
-
-                    {/* Top Summary Table */}
-                    <table className="w-full border-collapse mb-6 text-sm" style={{ borderColor: "rgb(209,213,219)" }}>
-                        <thead>
-                            <tr style={{ backgroundColor: "rgb(229,238,245)" }}>
-                                <th className="border py-1.5 px-3 font-semibold text-center w-1/2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
-                                    Credit (Recharge) in ₹
-                                </th>
-                                <th className="border py-1.5 px-3 font-semibold text-center w-1/2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
-                                    Debit (Swipe) in ₹
-                                </th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <tr>
-                                <td className="border py-1.5 text-center" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>0</td>
-                                <td className="border py-1.5 text-center" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
-                                    {summary?.totalToll ?? 0}
-                                </td>
-                            </tr>
-                        </tbody>
-                    </table>
-
-                    {/* Detailed Transactions Table */}
-                    <table className="w-full border-collapse text-xs" style={{ borderColor: "rgb(209,213,219)" }}>
-                        <thead>
-                            <tr style={{ backgroundColor: "rgb(229,238,245)" }}>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Processing Time</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Transaction Time</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Nature (C/D)</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Amount</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Closing Balance</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Description</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Transaction ID</th>
-                            </tr>
-                        </thead>
-                        <tbody className="text-center">
-                            {tollPlazas.map((plaza, idx) => {
-                                const txDate = generateStatementDate(
-                                    formData.statementFrom,
-                                    formData.statementTo,
-                                    idx,
-                                    tollPlazas.length
-                                );
-                                const processedDate = new Date(txDate.getTime() + 60000);
-
-                                return (
-                                    <tr key={idx}>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
-                                            {processedDate.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "2-digit" })}
-                                            <br />
-                                            {processedDate.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}
-                                        </td>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
-                                            {txDate.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "2-digit" })}
-                                            <br />
-                                            {txDate.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}
-                                        </td>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Debit</td>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
-                                            {plaza.toll ? `₹${plaza.toll}` : "—"}
-                                        </td>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
-                                            {plaza.closingBalance !== null ? `₹${plaza.closingBalance}` : "—"}
-                                        </td>
-                                        <td className="border p-2 text-left" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
-                                            Toll Payment at {plaza.name} TollPlaza - {plaza.state}
-                                        </td>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
-                                            {plaza.transactionId}
-                                        </td>
-                                    </tr>
-                                );
-                            })}
-                        </tbody>
-                    </table>
                 </div>
+
+                {/* Customer Details */}
+                <div className="space-y-1.5 text-sm font-medium mb-6">
+                    <div className="grid grid-cols-12">
+                        <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Customer Name</span>
+                        <span className="col-span-9 uppercase font-bold" style={{ color: "rgb(0,0,0)" }}>: {formData.ownerName || "DURGESH VERMA"}</span>
+                    </div>
+                    <div className="grid grid-cols-12">
+                        <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Customer Mobile</span>
+                        <span className="col-span-9" style={{ color: "rgb(0,0,0)" }}>: {formData.mobile}</span>
+                    </div>
+                    <div className="grid grid-cols-12">
+                        <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Truck Number</span>
+                        <span className="col-span-9 uppercase font-bold" style={{ color: "rgb(0,0,0)" }}>: {formData.truckNumber || "NL01AK0501"}</span>
+                    </div>
+                    <div className="grid grid-cols-12">
+                        <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Truck Owner Name</span>
+                        <span className="col-span-9 uppercase font-bold" style={{ color: "rgb(0,0,0)" }}>: {formData.ownerName || "DURGESH VERMA"}</span>
+                    </div>
+                    <div className="grid grid-cols-12">
+                        <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Route (From - To)</span>
+                        <span className="col-span-9 uppercase font-bold" style={{ color: "rgb(0,0,0)" }}>: {formData.from} - {formData.to}</span>
+                    </div>
+                    <div className="grid grid-cols-12">
+                        <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Statement Duration</span>
+                        <span className="col-span-9 font-bold" style={{ color: "rgb(0,0,0)" }}>: {formData.statementFrom} to {formData.statementTo}</span>
+                    </div>
+                </div>
+
+                {/* Top Summary Table */}
+                <table className="w-full border-collapse mb-6 text-sm" style={{ borderColor: "rgb(209,213,219)" }}>
+                    <thead>
+                        <tr style={{ backgroundColor: "rgb(229,238,245)" }}>
+                            <th className="border py-1.5 px-3 font-semibold text-center w-1/2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
+                                Credit (Recharge) in ₹
+                            </th>
+                            <th className="border py-1.5 px-3 font-semibold text-center w-1/2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
+                                Debit (Swipe) in ₹
+                            </th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td className="border py-1.5 text-center" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>0</td>
+                            <td className="border py-1.5 text-center" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
+                                {summary?.totalToll ?? 0}
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+
+                {/* Detailed Transactions Table */}
+                <table className="w-full border-collapse text-xs" style={{ borderColor: "rgb(209,213,219)" }}>
+                    <thead>
+                        <tr style={{ backgroundColor: "rgb(229,238,245)" }}>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Processing Time</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Transaction Time</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Nature (C/D)</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Amount</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Closing Balance</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Description</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Transaction ID</th>
+                        </tr>
+                    </thead>
+                    <tbody className="text-center">
+                        {tollPlazas.map((plaza, idx) => {
+                            // Use the real, calculated toll-crossing time from buildFromRoute
+                            // (start time + distance/speed) instead of a random statement-range date.
+                            const txDate = plaza.timestampDate ?? new Date();
+                            const processedDate = new Date(txDate.getTime() + 60000);
+
+                            return (
+                                <tr key={idx}>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
+                                        {processedDate.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "2-digit" })}
+                                        <br />
+                                        {processedDate.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}
+                                    </td>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
+                                        {txDate.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "2-digit" })}
+                                        <br />
+                                        {txDate.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}
+                                    </td>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Debit</td>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
+                                        {plaza.toll ? `₹${plaza.toll}` : "—"}
+                                    </td>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
+                                        {plaza.closingBalance !== null ? `₹${plaza.closingBalance}` : "—"}
+                                    </td>
+                                    <td className="border p-2 text-left" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
+                                        Toll Payment at {plaza.name} TollPlaza - {plaza.state}
+                                    </td>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
+                                        {plaza.transactionId}
+                                    </td>
+                                </tr>
+                            );
+                        })}
+                    </tbody>
+                </table>
             </div>
-            );
+        </div>
+    );
 }
