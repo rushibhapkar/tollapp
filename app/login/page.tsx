@@ -153,9 +153,9 @@ export default function LoginPage() {
         {/* Dev-only credentials hint — remove this block once real auth is wired up */}
         <div className="text-center text-xs text-gray-400 space-y-1">
           <p>Protected by FASTag Enterprise Portal Security</p>
-          <p className="text-gray-300">
+          {/* <p className="text-gray-300">
             Admin login: admin@fastag.com / admin123
-          </p>
+          </p> */}
         </div>
       </div>
     </div>
