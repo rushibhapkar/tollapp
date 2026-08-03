@@ -19,6 +19,10 @@
 
 # production
 /build
+# local data storage (contains vehicle/customer trip data — do not commit)
+/data/tripData.json
+/data/users.json
+/data/trintData.json
 
 # misc
 .DS_Store
