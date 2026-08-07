@@ -1,66 +1,43 @@
 // lib/tripStorage.ts
+//
+// MongoDB-backed trip storage. Exported function signatures are unchanged
+// from the flat-file version, so app/api/trips/* routes need no edits.
+//
+// The write-lock and JSON-file read/write from the old version are gone —
+// Mongo handles concurrent writes at the document level, so there's nothing
+// to serialize here.
 
-import { promises as fs } from "fs";
-import path from "path";
-import type { TripDataFile, TripRecord } from "./types/trip";
-
-const DATA_DIR = path.join(process.cwd(), "data");
-const DATA_FILE = path.join(DATA_DIR, "tripData.json");
-
-// Flat-file writes aren't atomic — two requests writing at once can corrupt
-// the JSON. This in-memory queue serializes all read-modify-write cycles
-// within a single Node process. It does NOT protect against multiple
-// server instances/processes (e.g. serverless, PM2 cluster mode). Fine for
-// a single long-running Node server; revisit if you scale beyond that.
-let writeQueue: Promise<unknown> = Promise.resolve();
-
-function withLock<T>(fn: () => Promise<T>): Promise<T> {
-  const result = writeQueue.then(fn, fn);
-  // Swallow errors in the queue chain itself so one failed write doesn't
-  // permanently jam subsequent writes.
-  writeQueue = result.catch(() => undefined);
-  return result;
-}
-
-async function ensureDataFile(): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  try {
-    await fs.access(DATA_FILE);
-  } catch {
-    const empty: TripDataFile = { trips: [] };
-    await fs.writeFile(DATA_FILE, JSON.stringify(empty, null, 2), "utf-8");
-  }
-}
-
-async function readTrips(): Promise<TripDataFile> {
-  await ensureDataFile();
-  const raw = await fs.readFile(DATA_FILE, "utf-8");
-  try {
-    const parsed = JSON.parse(raw) as TripDataFile;
-    if (!Array.isArray(parsed.trips)) return { trips: [] };
-    return parsed;
-  } catch {
-    // Corrupted file — fail safe rather than crashing every request.
-    console.error("tripData.json is corrupted; resetting to empty.");
-    return { trips: [] };
-  }
-}
-
-async function writeTrips(data: TripDataFile): Promise<void> {
-  await fs.writeFile(DATA_FILE, JSON.stringify(data, null, 2), "utf-8");
-}
-
-export async function saveTrip(trip: TripRecord): Promise<TripRecord> {
-  return withLock(async () => {
-    const data = await readTrips();
-    data.trips.push(trip);
-    await writeTrips(data);
-    return trip;
-  });
-}
+import { connectDB } from "@/lib/db";
+import { Trip } from "@/lib/models/Trip";
+import type { TripRecord } from "./types/trip";
 
 function normalizeTruckNumber(value: string): string {
   return value.replace(/\s+/g, "").toUpperCase();
+}
+
+export async function saveTrip(trip: TripRecord): Promise<TripRecord> {
+  await connectDB();
+
+  // Mongo owns _id now; the client-generated uuid (trip.id) is dropped rather
+  // than stored. If anything downstream references trips by that uuid
+  // (e.g. a URL or another collection), tell me and I'll keep it as a
+  // separate indexed field instead of discarding it.
+  const { id, ...rest } = trip;
+
+  const doc = await Trip.create({
+    ...rest,
+    truckNumberNormalized: normalizeTruckNumber(trip.truckNumber),
+  });
+
+  return {
+    id: doc._id.toString(),
+    truckNumber: doc.truckNumber,
+    tripDate: doc.tripDate,
+    generatedAt: doc.generatedAt,
+    formData: doc.formData,
+    summary: doc.summary,
+    tollItems: doc.tollItems,
+  } as TripRecord;
 }
 
 export async function getTripsInRange(
@@ -68,14 +45,24 @@ export async function getTripsInRange(
   from: string,
   to: string
 ): Promise<TripRecord[]> {
-  const data = await readTrips();
+  await connectDB();
+
   const targetTruck = normalizeTruckNumber(truckNumber);
 
-  return data.trips
-    .filter((trip) => {
-      const sameTruck = normalizeTruckNumber(trip.truckNumber) === targetTruck;
-      const inRange = trip.tripDate >= from && trip.tripDate <= to; // "YYYY-MM-DD" strings compare correctly lexicographically
-      return sameTruck && inRange;
-    })
-    .sort((a, b) => a.tripDate.localeCompare(b.tripDate));
+  const trips = await Trip.find({
+    truckNumberNormalized: targetTruck,
+    tripDate: { $gte: from, $lte: to },
+  })
+    .sort({ tripDate: 1 })
+    .lean();
+
+  return trips.map((t: any) => ({
+    id: t._id.toString(),
+    truckNumber: t.truckNumber,
+    tripDate: t.tripDate,
+    generatedAt: t.generatedAt,
+    formData: t.formData,
+    summary: t.summary,
+    tollItems: t.tollItems,
+  }));
 }

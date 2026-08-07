@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react"; import { useRouter } from "next/navigation";
 import {
     MapPin,
     ArrowUpDown,
@@ -10,8 +10,8 @@ import {
     Printer,
     Coins,
     FileText,
+    LogOut,
 } from "lucide-react";
-
 
 export interface TripFormData {
     from: string;
@@ -117,6 +117,8 @@ function normalizeToll(t: any): NormalizedToll {
 
 
 export default function TollCalculator() {
+    const router = useRouter();
+
     const [calculated, setCalculated] = useState(false);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -124,7 +126,7 @@ export default function TollCalculator() {
     const [summary, setSummary] = useState<RouteSummary | null>(null);
     const [pdfLoading, setPdfLoading] = useState(false);
     const [statementLoading, setStatementLoading] = useState(false);
-
+    const [account, setAccount] = useState<{ username: string; credits: number | null; role: "admin" | "user" } | null>(null);
     const [routeChoices, setRouteChoices] = useState<any[]>([]);
     const [selectedRouteIndex, setSelectedRouteIndex] = useState<number>(0);
     const [statementError, setStatementError] = useState<string | null>(null);
@@ -153,7 +155,21 @@ export default function TollCalculator() {
         dateLabel?: string;   // ← add this
 
     } | null>(null);
+    const loadAccount = async () => {
+        try {
+            const res = await fetch("/api/auth/me");
+            const data = await res.json();
+            if (res.ok) {
+                setAccount({ username: data.username, credits: data.credits, role: data.role });
+            }
+        } catch {
+            // Non-fatal — balance pill just won't render a number; page still works.
+        }
+    };
 
+    useEffect(() => {
+        loadAccount();
+    }, []);
     const exportPdfElement = async (filename: string) => {
         const html2pdf = (await import("html2pdf.js")).default;
         const element = document.getElementById("pdf-template");
@@ -175,6 +191,13 @@ export default function TollCalculator() {
     };
 
 
+    const handleLogout = async () => {
+        try {
+            await fetch("/api/auth/logout", { method: "POST" });
+        } finally {
+            router.push("/login");
+        }
+    };
     // Formats an ISO date string ("2026-08-03") as "03 August 26" for display.
     // Keep the raw ISO value in formData for the <input type="date"> to work correctly —
     // only use this when showing the date to the user.
@@ -396,6 +419,7 @@ const handlePrintPDF = async () => {
       alert(creditData?.error ?? "Not enough credit to download this PDF.");
       return;
     }
+    loadAccount(); // refresh balance pill
 
     await exportPdfElement(`FASTag_Statement_${formData.truckNumber}.pdf`);
 
@@ -420,94 +444,95 @@ const handlePrintPDF = async () => {
 };
 
 const handleGenerateStatement = async () => {
-  setStatementError(null);
+        setStatementError(null);
 
-  // Validate BEFORE spending credit
-  if (!formData.truckNumber?.trim()) {
-    setStatementError("Please enter a truck number before generating a statement.");
-    return;
-  }
-//   const truckNumberPattern = /^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{1,4}$/i; // adjust to your real format
-//   if (!truckNumberPattern.test(formData.truckNumber.trim())) {
-//     setStatementError("Truck number doesn't look valid. Please check and try again.");
-//     return;
-//   }
-  if (!formData.statementFrom || !formData.statementTo) {
-    setStatementError("Please select both a from and to date.");
-    return;
-  }
-  if (formData.statementFrom > formData.statementTo) {
-    setStatementError("'From' date must not be after 'To' date.");
-    return;
-  }
+        // Validate BEFORE spending credit
+        if (!formData.truckNumber?.trim()) {
+            setStatementError("Please enter a truck number before generating a statement.");
+            return;
+        }
+        //   const truckNumberPattern = /^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{1,4}$/i; // adjust to your real format
+        //   if (!truckNumberPattern.test(formData.truckNumber.trim())) {
+        //     setStatementError("Truck number doesn't look valid. Please check and try again.");
+        //     return;
+        //   }
+        if (!formData.statementFrom || !formData.statementTo) {
+            setStatementError("Please select both a from and to date.");
+            return;
+        }
+        if (formData.statementFrom > formData.statementTo) {
+            setStatementError("'From' date must not be after 'To' date.");
+            return;
+        }
 
-  setStatementLoading(true);
-  try {
-    const creditRes = await fetch("/api/user/deduct-credit", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ amount: 5, reason: "statement_pdf" }),
-    });
-    const creditData = await creditRes.json();
-    if (!creditRes.ok) {
-      setStatementError(creditData?.error ?? "Not enough credit to generate this statement.");
-      return;
-    }
+        setStatementLoading(true);
+        try {
+            const creditRes = await fetch("/api/user/deduct-credit", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ amount: 5, reason: "statement_pdf" }),
+            });
+            const creditData = await creditRes.json();
+            if (!creditRes.ok) {
+                setStatementError(creditData?.error ?? "Not enough credit to generate this statement.");
+                return;
+            }
+            loadAccount(); // refresh balance pill
 
-    const params = new URLSearchParams({
-      truckNumber: formData.truckNumber.trim(),
-      from: formData.statementFrom,
-      to: formData.statementTo,
-    });
-    const rangeRes = await fetch(`/api/trips/range?${params.toString()}`);
-    const rangeData = await rangeRes.json();
-    if (!rangeRes.ok) {
-      setStatementError(rangeData?.error ?? "Could not fetch trips for this range.");
-      return;
-    }
+            const params = new URLSearchParams({
+                truckNumber: formData.truckNumber.trim(),
+                from: formData.statementFrom,
+                to: formData.statementTo,
+            });
+            const rangeRes = await fetch(`/api/trips/range?${params.toString()}`);
+            const rangeData = await rangeRes.json();
+            if (!rangeRes.ok) {
+                setStatementError(rangeData?.error ?? "Could not fetch trips for this range.");
+                return;
+            }
 
-    const trips: TripRecord[] = rangeData.trips ?? [];
-    if (trips.length === 0) {
-      setStatementError(
-        `No saved trips found for ${formData.truckNumber.trim().toUpperCase()} between ${formData.statementFrom} and ${formData.statementTo}. Try a wider date range.`
-      );
-      return;
-    }
+            const trips: TripRecord[] = rangeData.trips ?? [];
+            if (trips.length === 0) {
+                setStatementError(
+                    `No saved trips found for ${formData.truckNumber.trim().toUpperCase()} between ${formData.statementFrom} and ${formData.statementTo}. Try a wider date range.`
+                );
+                return;
+            }
 
-    const mergedTollItems: TollItem[] = trips.flatMap((trip) =>
-      trip.tollItems.map((item) => ({
-        ...item,
-        timestampDate: item.timestampDate ? new Date(item.timestampDate) : null,
-      }))
-    );
+            const mergedTollItems: TollItem[] = trips.flatMap((trip) =>
+                trip.tollItems.map((item) => ({
+                    ...item,
+                    timestampDate: item.timestampDate ? new Date(item.timestampDate) : null,
+                }))
+            );
 
-    const mergedSummary: RouteSummary = {
-      ...trips[trips.length - 1].summary,
-      totalToll: trips.reduce((sum, t) => sum + (t.summary.totalToll ?? 0), 0),
-      plazaCount: mergedTollItems.length,
-      routeName: `Statement — ${formData.truckNumber} (${formData.statementFrom} to ${formData.statementTo})`,
+            const mergedSummary: RouteSummary = {
+                ...trips[trips.length - 1].summary,
+                totalToll: trips.reduce((sum, t) => sum + (t.summary.totalToll ?? 0), 0),
+                plazaCount: mergedTollItems.length,
+                routeName: `Statement — ${formData.truckNumber} (${formData.statementFrom} to ${formData.statementTo})`,
+            };
+
+            setPdfRenderData({
+                formData: { ...formData, from: formData.statementFrom, to: formData.statementTo },
+                summary: mergedSummary,
+                tollItems: mergedTollItems,
+                dateLabel: `${formatDisplayDate(formData.statementFrom)} - ${formatDisplayDate(formData.statementTo)}`,
+            });
+
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+
+            await exportPdfElement(
+                `FASTag_Statement_${formData.truckNumber}_${formData.statementFrom}_to_${formData.statementTo}.pdf`
+            );
+        } catch (err) {
+            console.error("Statement generation error:", err);
+            setStatementError("Something went wrong while generating the statement. Please try again.");
+        } finally {
+            setPdfRenderData(null);
+            setStatementLoading(false);
+        }
     };
-
-    setPdfRenderData({
-      formData: { ...formData, from: formData.statementFrom, to: formData.statementTo },
-      summary: mergedSummary,
-      tollItems: mergedTollItems,
-      dateLabel: `${formatDisplayDate(formData.statementFrom)} - ${formatDisplayDate(formData.statementTo)}`,
-    });
-
-    await new Promise((resolve) => requestAnimationFrame(resolve));
-
-    await exportPdfElement(
-      `FASTag_Statement_${formData.truckNumber}_${formData.statementFrom}_to_${formData.statementTo}.pdf`
-    );
-  } catch (err) {
-    console.error("Statement generation error:", err);
-    setStatementError("Something went wrong while generating the statement. Please try again.");
-  } finally {
-    setPdfRenderData(null);
-    setStatementLoading(false);
-  }
-};
     // ⚠️ THIS ENTIRE BLOCK BELOW IS LEFTOVER — duplicate, unguarded
 
     const displayFormData = pdfRenderData?.formData ?? formData;
@@ -527,11 +552,23 @@ const handleGenerateStatement = async () => {
                         <h1 className="text-2xl font-bold text-slate-900">Calculate Toll</h1>
                         <p className="text-sm text-gray-500">Enter your trip and get instant toll costs.</p>
                     </div>
-                    <div className="bg-white border border-gray-200 px-4 py-2 rounded-xl flex items-center gap-2 shadow-sm">
-                        <span className="p-1 bg-indigo-50 text-indigo-600 rounded-lg">
-                            <Coins size={16} />
-                        </span>
-                        <span className="font-semibold text-slate-800">₹9,960</span>
+                    <div className="flex items-center gap-3">
+                        {account?.role !== "admin" && (
+                            <div className="bg-white border border-gray-200 px-4 py-2 rounded-xl flex items-center gap-2 shadow-sm">
+                                <span className="p-1 bg-indigo-50 text-indigo-600 rounded-lg">
+                                    <Coins size={16} />
+                                </span>
+                                <span className="font-semibold text-slate-800">
+                                    {account ? `₹${account.credits}` : "—"}
+                                </span>
+                            </div>
+                        )}
+                        <button
+                            onClick={handleLogout}
+                            className="flex items-center gap-1.5 px-3 py-2.5 bg-white border border-gray-200 text-sm text-gray-500 hover:text-red-600 hover:border-red-200 hover:bg-red-50 rounded-xl transition shadow-sm"
+                        >
+                            <LogOut size={16} />
+                        </button>
                     </div>
                 </div>
 
@@ -751,10 +788,10 @@ const handleGenerateStatement = async () => {
                                 <span>{statementLoading ? "Preparing statement..." : "Generate Statement PDF (₹5)"}</span>
                             </button>
                             {statementError && (
-    <p className="text-sm text-red-600 bg-red-50 border border-red-100 rounded-xl px-4 py-2">
-        {statementError}
-    </p>
-)}
+                                <p className="text-sm text-red-600 bg-red-50 border border-red-100 rounded-xl px-4 py-2">
+                                    {statementError}
+                                </p>
+                            )}
                         </div>
 
                         {/* Logo Uploads */}
@@ -966,83 +1003,83 @@ const handleGenerateStatement = async () => {
                     <div className="grid grid-cols-12">
                         <span className="col-span-3" style={{ color: "rgb(31,41,55)" }}>Statement Duration</span>
                         <span className="col-span-9 font-bold" style={{ color: "rgb(0,0,0)" }}> : {displayDateLabel}</span>                </div>
- </div>
-                    {/* Top Summary Table */}
-                    <table className="w-full border-collapse mb-6 text-sm" style={{ borderColor: "rgb(209,213,219)" }}>
-                        <thead>
-                            <tr style={{ backgroundColor: "rgb(229,238,245)" }}>
-
-<th className="border py-1.5 px-3 font-semibold text-center w-1/2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)", verticalAlign: "middle" }}>
-    Credit (Recharge) in ₹
-</th>
-<th className="border py-1.5 px-3 font-semibold text-center w-1/2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)", verticalAlign: "middle" }}>
-    Debit (Swipe) in ₹
-</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <tr>
-
-<td className="border py-1.5 text-center" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)", verticalAlign: "middle" }}>0</td>
-<td className="border py-1.5 text-center" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)", verticalAlign: "middle" }}>
-    {displaySummary?.totalToll ?? 0}
-</td>
-                            </tr>
-                        </tbody>
-                    </table>
-
-                    {/* Detailed Transactions Table */}
-                    <table className="w-full border-collapse text-xs" style={{ borderColor: "rgb(209,213,219)" }}>
-                        <thead>
-                            <tr style={{ backgroundColor: "rgb(229,238,245)" }}>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Processing Time</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Transaction Time</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Nature (C/D)</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Amount</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Closing Balance</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Description</th>
-                                <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Transaction ID</th>
-                            </tr>
-                        </thead>
-<tbody className="text-center">
-                            {displayTollPlazas.map((plaza, idx) => {
-                                // Use the real, calculated toll-crossing time from buildFromRoute
-                                // (start time + distance/speed) instead of a random statement-range date.
-                                const txDate = plaza.timestampDate ?? new Date();
-                                const processedDate = new Date(txDate.getTime() + 60000);
-
-                                return (
-                                    <tr key={idx}>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
-                                            {processedDate.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "2-digit" })}
-                                            <br />
-                                            {processedDate.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}
-                                        </td>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
-                                            {txDate.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "2-digit" })}
-                                            <br />
-                                            {txDate.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}
-                                        </td>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Debit</td>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
-                                            {plaza.toll ? `₹${plaza.toll}` : "—"}
-                                        </td>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
-                                            {plaza.closingBalance !== null ? `₹${plaza.closingBalance}` : "—"}
-                                        </td>
-                                        <td className="border p-2 text-left" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
-                                            Toll Payment at {plaza.name} TollPlaza - {plaza.state}
-                                        </td>
-                                        <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
-                                            {plaza.transactionId}
-                                        </td>
-                                    </tr>
-                                );
-                            })}
-                        </tbody>
-                    </table>
                 </div>
+                {/* Top Summary Table */}
+                <table className="w-full border-collapse mb-6 text-sm" style={{ borderColor: "rgb(209,213,219)" }}>
+                    <thead>
+                        <tr style={{ backgroundColor: "rgb(229,238,245)" }}>
+
+                            <th className="border py-1.5 px-3 font-semibold text-center w-1/2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)", verticalAlign: "middle" }}>
+                                Credit (Recharge) in ₹
+                            </th>
+                            <th className="border py-1.5 px-3 font-semibold text-center w-1/2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)", verticalAlign: "middle" }}>
+                                Debit (Swipe) in ₹
+                            </th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+
+                            <td className="border py-1.5 text-center" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)", verticalAlign: "middle" }}>0</td>
+                            <td className="border py-1.5 text-center" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)", verticalAlign: "middle" }}>
+                                {displaySummary?.totalToll ?? 0}
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+
+                {/* Detailed Transactions Table */}
+                <table className="w-full border-collapse text-xs" style={{ borderColor: "rgb(209,213,219)" }}>
+                    <thead>
+                        <tr style={{ backgroundColor: "rgb(229,238,245)" }}>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Processing Time</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Transaction Time</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Nature (C/D)</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Amount</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Closing Balance</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Description</th>
+                            <th className="border p-2 font-semibold" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Transaction ID</th>
+                        </tr>
+                    </thead>
+                    <tbody className="text-center">
+                        {displayTollPlazas.map((plaza, idx) => {
+                            // Use the real, calculated toll-crossing time from buildFromRoute
+                            // (start time + distance/speed) instead of a random statement-range date.
+                            const txDate = plaza.timestampDate ?? new Date();
+                            const processedDate = new Date(txDate.getTime() + 60000);
+
+                            return (
+                                <tr key={idx}>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
+                                        {processedDate.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "2-digit" })}
+                                        <br />
+                                        {processedDate.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}
+                                    </td>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
+                                        {txDate.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "2-digit" })}
+                                        <br />
+                                        {txDate.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}
+                                    </td>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>Debit</td>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
+                                        {plaza.toll ? `₹${plaza.toll}` : "—"}
+                                    </td>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
+                                        {plaza.closingBalance !== null ? `₹${plaza.closingBalance}` : "—"}
+                                    </td>
+                                    <td className="border p-2 text-left" style={{ borderColor: "rgb(209,213,219)", color: "rgb(0,0,0)" }}>
+                                        Toll Payment at {plaza.name} TollPlaza - {plaza.state}
+                                    </td>
+                                    <td className="border p-2" style={{ borderColor: "rgb(209,213,219)", color: "rgb(107,114,128)" }}>
+                                        {plaza.transactionId}
+                                    </td>
+                                </tr>
+                            );
+                        })}
+                    </tbody>
+                </table>
             </div>
-            
-            );
+        </div>
+
+    );
 }

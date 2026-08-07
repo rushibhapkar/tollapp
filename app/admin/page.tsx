@@ -1,8 +1,8 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { UserPlus, Wallet, RefreshCw } from "lucide-react";
-
+import { useRouter } from "next/navigation";
+import { UserPlus, Wallet, RefreshCw, LogOut } from "lucide-react";
 interface User {
   id: string;
   username: string;
@@ -11,6 +11,9 @@ interface User {
 }
 
 export default function AdminPage() {
+  
+  const router = useRouter();
+
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -23,7 +26,13 @@ export default function AdminPage() {
   });
 
   const [creditAmounts, setCreditAmounts] = useState<Record<string, string>>({});
-
+  const handleLogout = async () => {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } finally {
+      router.push("/login");
+    }
+  };
   const loadUsers = async () => {
     setLoading(true);
     setError(null);
@@ -94,11 +103,20 @@ export default function AdminPage() {
   return (
     <div className="min-h-screen bg-[#F8FAFC] p-4 md:p-8 font-sans text-gray-800">
       <div className="max-w-3xl mx-auto space-y-6">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900">Admin — User Management</h1>
-          <p className="text-sm text-gray-500">
-            Create user accounts and manage their download credits.
-          </p>
+<div className="flex items-start justify-between">
+          <div>
+            <h1 className="text-2xl font-bold text-slate-900">Admin — User Management</h1>
+            <p className="text-sm text-gray-500">
+              Create user accounts and manage their download credits.
+            </p>
+          </div>
+          <button
+            onClick={handleLogout}
+            className="flex items-center gap-1.5 px-3 py-2 text-sm text-gray-500 hover:text-red-600 hover:bg-red-50 rounded-xl transition"
+          >
+            <LogOut size={16} />
+            Logout
+          </button>
         </div>
 
         {error && (

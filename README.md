@@ -79,8 +79,7 @@ Visit `http://localhost:3000` — you'll be redirected to `/login`.
 
 **Admin login** (hardcoded, defined in `lib/auth.ts`):
 ```
-Email: admin@fastag.com
-Password: admin123
+
 ```
 
 From `/admin`, create additional user accounts and give them starting credit. Regular users log in at `/login` and land on the toll calculator at `/`.

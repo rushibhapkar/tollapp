@@ -1,113 +1,143 @@
-import fs from "fs";
-import path from "path";
-
-// ---------------------------------------------------------------------------
-// JSON-file-backed user store. Works fine for local/self-hosted use.
-// NOTE: this will NOT persist on serverless hosts (e.g. Vercel) since their
-// filesystem is ephemeral/read-only in production — swap this file for a real
-// database (Postgres, SQLite, etc.) before deploying there. Nothing outside
-// this file needs to change to make that swap; every API route only calls
-// the functions below.
+// lib/users.ts
 //
-// Passwords are stored in PLAIN TEXT here for simplicity during development.
-// Before any real users use this, hash passwords (e.g. with bcrypt) instead
-// of storing/comparing them directly.
-// ---------------------------------------------------------------------------
+// MongoDB-backed user store. Passwords are stored and compared as PLAIN
+// TEXT — no hashing — so admin can view them directly. Every function here
+// is ASYNC (Mongo access).
+
+import { connectDB } from "@/lib/db";
+import { User as UserModel } from "@/lib/models/User";
 
 export interface User {
   id: string;
   username: string;
-  password: string;
+  password: string; // plain text
   credits: number;
+  role: "admin" | "user";
   createdAt: string;
 }
 
-const DATA_FILE = path.join(process.cwd(), "data", "users.json");
-
-function ensureFile() {
-  const dir = path.dirname(DATA_FILE);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  if (!fs.existsSync(DATA_FILE)) fs.writeFileSync(DATA_FILE, "[]", "utf-8");
+function toUser(doc: any): User {
+  return {
+    id: doc._id.toString(),
+    username: doc.username,
+    password: doc.password,
+    credits: doc.credits,
+    role: doc.role ?? "user",
+    createdAt: doc.createdAt instanceof Date ? doc.createdAt.toISOString() : doc.createdAt,
+  };
 }
 
-export function getUsers(): User[] {
-  ensureFile();
-  const raw = fs.readFileSync(DATA_FILE, "utf-8");
-  try {
-    return JSON.parse(raw) as User[];
-  } catch {
-    return [];
-  }
+export async function getUsers(): Promise<User[]> {
+  await connectDB();
+  const docs = await UserModel.find().lean();
+  return docs.map(toUser);
 }
 
-function saveUsers(users: User[]) {
-  ensureFile();
-  fs.writeFileSync(DATA_FILE, JSON.stringify(users, null, 2), "utf-8");
-}
-
-export function createUser(
+export async function createUser(
   username: string,
   password: string,
-  initialCredits: number
-): User {
-  const users = getUsers();
+  initialCredits: number,
+  role: "admin" | "user" = "user"
+): Promise<User> {
+  await connectDB();
 
-  if (users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
+  const existing = await UserModel.findOne({ username }).collation({
+    locale: "en",
+    strength: 2,
+  });
+  if (existing) {
     throw new Error("Username already exists");
   }
 
-  const newUser: User = {
-    id: Date.now().toString(),
+  const doc = await UserModel.create({
     username,
     password,
     credits: initialCredits,
-    createdAt: new Date().toISOString(),
-  };
+    role,
+  });
 
-  users.push(newUser);
-  saveUsers(users);
-  return newUser;
+  return toUser(doc);
 }
 
-export function findUser(username: string): User | undefined {
-  return getUsers().find(
-    (u) => u.username.toLowerCase() === username.toLowerCase()
+export async function findUser(username: string): Promise<User | undefined> {
+  await connectDB();
+  const doc = await UserModel.findOne({ username }).collation({
+    locale: "en",
+    strength: 2,
+  });
+  return doc ? toUser(doc) : undefined;
+}
+
+export async function validateUser(
+  username: string,
+  password: string
+): Promise<User | null> {
+  const user = await findUser(username);
+  if (!user) return null;
+  return user.password === password ? user : null;
+}
+
+export async function resetPassword(
+  username: string,
+  newPassword: string
+): Promise<User | null> {
+  await connectDB();
+  const doc = await UserModel.findOneAndUpdate(
+    { username },
+    { $set: { password: newPassword } },
+    { new: true, collation: { locale: "en", strength: 2 } }
   );
+  return doc ? toUser(doc) : null;
 }
 
-export function validateUser(username: string, password: string): User | null {
-  const user = findUser(username);
-  if (user && user.password === password) return user;
-  return null;
-}
+export async function changePassword(
+  username: string,
+  currentPassword: string,
+  newPassword: string
+): Promise<{ success: boolean; error?: string }> {
+  const user = await validateUser(username, currentPassword);
+  if (!user) {
+    return { success: false, error: "Current password is incorrect" };
+  }
 
-export function addCredit(username: string, amount: number): User | null {
-  const users = getUsers();
-  const idx = users.findIndex(
-    (u) => u.username.toLowerCase() === username.toLowerCase()
+  await connectDB();
+  await UserModel.updateOne(
+    { username },
+    { $set: { password: newPassword } },
+    { collation: { locale: "en", strength: 2 } }
   );
-  if (idx === -1) return null;
-
-  users[idx].credits += amount;
-  saveUsers(users);
-  return users[idx];
+  return { success: true };
 }
 
-export function deductCredit(
+export async function addCredit(
   username: string,
   amount: number
-): { success: boolean; user?: User; error?: string } {
-  const users = getUsers();
-  const idx = users.findIndex(
-    (u) => u.username.toLowerCase() === username.toLowerCase()
+): Promise<User | null> {
+  await connectDB();
+  const doc = await UserModel.findOneAndUpdate(
+    { username },
+    { $inc: { credits: amount } },
+    { new: true, collation: { locale: "en", strength: 2 } }
   );
+  return doc ? toUser(doc) : null;
+}
 
-  if (idx === -1) return { success: false, error: "User not found" };
-  if (users[idx].credits < amount) {
+export async function deductCredit(
+  username: string,
+  amount: number
+): Promise<{ success: boolean; user?: User; error?: string }> {
+  await connectDB();
+
+  const doc = await UserModel.findOne({ username }).collation({
+    locale: "en",
+    strength: 2,
+  });
+  if (!doc) return { success: false, error: "User not found" };
+  if (doc.credits < amount) {
     return { success: false, error: "Insufficient credits" };
   }
 
-  users[idx].credits -= amount;
-  saveUsers(users);
-  return { success: true, user: users[idx] };
+  doc.credits -= amount;
+  await doc.save();
+  return { success: true, user: toUser(doc) };
 }

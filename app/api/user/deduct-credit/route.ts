@@ -20,7 +20,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ success: true, role: "admin", credits: null });
   }
 
-  const result = deductCredit(payload.username, CREDIT_COST_PER_DOWNLOAD);
+  const result = await deductCredit(payload.username, CREDIT_COST_PER_DOWNLOAD);
   if (!result.success) {
     return NextResponse.json({ error: result.error ?? "Failed to deduct credit" }, { status: 400 });
   }

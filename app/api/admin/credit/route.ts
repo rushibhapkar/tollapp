@@ -11,7 +11,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const user = addCredit(username, Number(amount));
+  const user = await addCredit(username, Number(amount));
   if (!user) {
     return NextResponse.json({ error: "User not found" }, { status: 404 });
   }

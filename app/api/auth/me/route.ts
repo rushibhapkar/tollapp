@@ -20,8 +20,7 @@ export async function GET(req: NextRequest) {
   }
 
   // Look up live credit balance rather than trusting a stale cookie value
-  const user = findUser(payload.username);
-  if (!user) {
+const user = await findUser(payload.username);  if (!user) {
     return NextResponse.json({ error: "User not found" }, { status: 404 });
   }
 

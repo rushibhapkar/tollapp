@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import { validateUser } from "@/lib/users";
-import { DUMMY_ADMIN } from "@/lib/auth";
 
 const AUTH_COOKIE_NAME = "authUser";
 const AUTH_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 8; // 8 hours
@@ -28,15 +27,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Admin login (hardcoded account)
-    if (username === DUMMY_ADMIN.username && password === DUMMY_ADMIN.password) {
-      const res = NextResponse.json({ success: true, role: "admin", username });
-      setSessionCookie(res, { username, role: "admin" });
-      return res;
-    }
-
-    // Regular user login, checked against data/users.json
-    const user = validateUser(username, password);
+    // Single lookup covers both admin and regular users now — role comes
+    // from the DB document, not a hardcoded constant.
+    const user = await validateUser(username, password);
     if (!user) {
       return NextResponse.json(
         { error: "Invalid username or password" },
@@ -46,11 +39,11 @@ export async function POST(req: NextRequest) {
 
     const res = NextResponse.json({
       success: true,
-      role: "user",
+      role: user.role,
       username: user.username,
-      credits: user.credits,
+      credits: user.role === "admin" ? null : user.credits,
     });
-    setSessionCookie(res, { username: user.username, role: "user" });
+    setSessionCookie(res, { username: user.username, role: user.role });
     return res;
   } catch (err) {
     console.error("Login error:", err);
