@@ -170,26 +170,45 @@ export default function TollCalculator() {
     useEffect(() => {
         loadAccount();
     }, []);
-    const exportPdfElement = async (filename: string) => {
-        const html2pdf = (await import("html2pdf.js")).default;
-        const element = document.getElementById("pdf-template");
-        if (!element) throw new Error("PDF template element not found");
 
-        element.style.display = "block";
-        try {
-            const opt = {
-                margin: 0,
-                filename,
-                image: { type: "jpeg" as const, quality: 0.98 },
-                html2canvas: { scale: 2 },
-                jsPDF: { unit: "in", format: "letter", orientation: "portrait" as const },
-            };
-            await html2pdf().set(opt).from(element).save();
-        } finally {
-            element.style.display = "none";
-        }
+const exportPdfElement = async (filename: string) => {
+  const html2pdf = (await import("html2pdf.js")).default;
+  const element = document.getElementById("pdf-template");
+  if (!element) throw new Error("PDF template element not found");
+
+  element.style.display = "block";
+  try {
+    const opt = {
+      margin: 0,
+      filename,
+      image: { type: "jpeg" as const, quality: 0.98 },
+      html2canvas: { scale: 2 },
+      jsPDF: { unit: "in", format: "letter", orientation: "portrait" as const },
     };
 
+    // Detect if running inside our React Native WebView wrapper
+    const isInMobileApp = typeof (window as any).ReactNativeWebView !== "undefined";
+
+if (isInMobileApp) {
+  const pdfWorker: any = html2pdf().set(opt).from(element);
+  const pdfBase64: string = await pdfWorker.outputPdf("datauristring");
+
+  const base64Data = pdfBase64.split(",")[1];
+
+  (window as any).ReactNativeWebView.postMessage(
+    JSON.stringify({
+      type: "PDF_BASE64",
+      filename,
+      base64: base64Data,
+    })
+  );
+}else {
+      await html2pdf().set(opt).from(element).save();
+    }
+  } finally {
+    element.style.display = "none";
+  }
+};
 
     const handleLogout = async () => {
         try {
